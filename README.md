@@ -99,6 +99,50 @@ verified = v.verify(
 # all caveats were met
 ```
 
+### Third-Party Caveats and Discharge Bundles
+
+When a root macaroon carries third-party caveats, the receiver must obtain a
+discharge macaroon from each external service and present them together.
+`prepare_bundle` collects exactly the discharge macaroons reachable from the
+root (following third-party caveat references through any depth of nested
+delegation), and `Verifier.verify(..., max_edges=...)` verifies the whole
+bundle in one call:
+
+```python
+from pymacaroons import Macaroon, Verifier
+
+# The root macaroon delegates to two external services; one of those
+# discharges delegates further, and both may reference the same discharge.
+root = Macaroon(location='http://mybank/', identifier='key-for-bob',
+                key='asdfasdfas-a-very-secret-signing-key')
+root.add_third_party_caveat('http://auth.mybank/', auth_key, 'auth-id')
+
+# ... the receiver gathers the discharge macaroons from each service ...
+
+# Bundle the discharges the root actually depends on. Each reachable
+# discharge is included once (even if several caveats reference it), as a
+# copy bound to the root's final signature, ordered by identifier bytes.
+# Unrelated discharges are left out. max_edges bounds the bundle: every
+# reachable discharge and every third-party caveat in the root counts as
+# one edge.
+bundle = root.prepare_bundle(discharges, max_edges=64)
+
+# Later, the target service verifies the root together with the bundle.
+# The root signature, every reachable discharge's signature and binding
+# to the root, and the key unwrapped from every reference are all checked
+# before any first-party caveat is tested. Verification is iterative, so
+# deep delegation chains are safe.
+v = Verifier()
+v.satisfy_exact('account = 3735928559')
+verified = v.verify(root, keys[root.identifier], bundle, max_edges=64)
+```
+
+`max_edges` must be a non-negative integer (`True`/`False`, floats, strings,
+etc. raise `ValueError`). A bundle exactly at the limit passes; exceeding the
+limit, a missing discharge, a reference cycle, or duplicate/root-colliding
+identifiers all raise `MacaroonVerificationFailedException`. Passing
+`max_edges=None` (the default) keeps the previous verification behavior.
+
 ## Documentation
 
 The latest documentation can always be found on [ReadTheDocs](http://pymacaroons.readthedocs.org/en/latest/).

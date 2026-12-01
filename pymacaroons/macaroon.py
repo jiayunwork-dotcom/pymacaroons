@@ -3,6 +3,11 @@ import copy
 from base64 import standard_b64encode
 
 from pymacaroons.binders import HashSignaturesBinder
+from pymacaroons.bundle import (
+    index_discharges,
+    traverse_reachable,
+    validate_max_edges
+)
 from pymacaroons.serializers.binary_serializer import BinarySerializer
 from pymacaroons.exceptions import MacaroonInitException
 from pymacaroons.utils import (
@@ -137,6 +142,46 @@ class Macaroon(object):
         '''
         protected = discharge_macaroon.copy()
         return HashSignaturesBinder(self).bind(protected)
+
+    def prepare_bundle(self, discharges, *, max_edges):
+        ''' Return the discharge macaroons this (root) macaroon depends
+        on, bound and ready to be sent with a request.
+
+        Follows the third-party caveat references reachable from this
+        macaroon, matching caveats to the given discharge macaroons by
+        raw identifier bytes. A discharge referenced by multiple
+        delegations is included only once. Discharges that are not
+        reachable from this macaroon are left out of the bundle.
+
+        The bundle is a tuple of the reachable discharge macaroons,
+        ordered by raw identifier bytes, each bound as a copy to this
+        macaroon's final signature. Neither this macaroon nor the given
+        discharge macaroons are modified.
+
+        The bundle is bounded by max_edges: every reachable discharge
+        macaroon counts as one edge, and every third-party caveat in
+        this macaroon counts as one edge, with multiple references
+        between the same pair of macaroons counted separately. A bundle
+        exactly at the limit is allowed.
+
+        :param discharges: an iterable of candidate discharge macaroons
+        :param max_edges: maximum number of edges allowed; must be a
+            non-negative integer
+        :return: tuple of bound discharge macaroons, sorted by
+            identifier bytes
+        :raises ValueError: if max_edges is not a non-negative integer
+        :raises MacaroonVerificationFailedException: if a discharge
+            identifier is duplicated or matches this macaroon's
+            identifier, if a reference has no matching discharge, if
+            references form a cycle, or if the edge limit is exceeded
+        '''
+        validate_max_edges(max_edges)
+        discharges_by_id = index_discharges(self, discharges)
+        reachable = traverse_reachable(self, discharges_by_id, max_edges)
+        ordered = sorted(reachable, key=lambda m: m.identifier_bytes)
+        return tuple(
+            self.prepare_for_request(discharge) for discharge in ordered
+        )
 
     def add_first_party_caveat(self, predicate, **kwargs):
         return self.first_party_caveat_delegate.add_first_party_caveat(

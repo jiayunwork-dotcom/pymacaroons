@@ -6,8 +6,19 @@ try:
 except ImportError:
     from pymacaroons.utils import equals as constant_time_compare
 
+from nacl.exceptions import CryptoError
+
 from pymacaroons.binders import HashSignaturesBinder
-from pymacaroons.exceptions import MacaroonInvalidSignatureException
+from pymacaroons.bundle import (
+    index_discharges,
+    traverse_reachable,
+    validate_max_edges
+)
+from pymacaroons.exceptions import (
+    MacaroonInvalidSignatureException,
+    MacaroonUnmetCaveatException,
+    MacaroonVerificationFailedException,
+)
 from pymacaroons.caveat_delegates import (
     FirstPartyCaveatVerifierDelegate,
     ThirdPartyCaveatVerifierDelegate,
@@ -46,14 +57,170 @@ class Verifier(object):
     def verify_exact(self, predicate):
         return predicate in self.predicates
 
-    def verify(self, macaroon, key, discharge_macaroons=None):
-        key = generate_derived_key(convert_to_bytes(key))
-        return self.verify_discharge(
-            macaroon,
+    def verify(self, macaroon, key, discharge_macaroons=None, *,
+               max_edges=None):
+        '''Verify a macaroon and, optionally, its discharge macaroons.
+
+        With the default max_edges=None this verifies the macaroon and
+        any discharge macaroons exactly as previous versions did.
+
+        When max_edges is a non-negative integer, bundle verification
+        mode is used instead: the discharge macaroons reachable from the
+        root are resolved (the same set Macaroon.prepare_bundle would
+        produce), bounded by max_edges, and the whole bundle is verified
+        iteratively. The root signature, the signature and root binding
+        of every reachable discharge, and the key unwrapped from every
+        third-party reference are checked before any first-party caveat
+        of the root or a reachable discharge is tested against the
+        registered callbacks. Unreachable discharge macaroons are
+        ignored. Returns True only if every check and caveat is met.
+
+        :param macaroon: the root macaroon to verify
+        :param key: the key matching the root macaroon identifier
+        :param discharge_macaroons: an iterable of discharge macaroons;
+            None is treated as an empty set
+        :param max_edges: None for legacy verification, or a
+            non-negative integer bounding the bundle (every reachable
+            discharge macaroon and every third-party caveat in the root
+            counts as one edge)
+        :return: True if verification succeeds
+        :raises ValueError: if max_edges is neither None nor a
+            non-negative integer
+        :raises MacaroonVerificationFailedException: if verification
+            fails
+        '''
+        if max_edges is None:
+            key = generate_derived_key(convert_to_bytes(key))
+            return self.verify_discharge(
+                macaroon,
+                macaroon,
+                key,
+                discharge_macaroons
+            )
+        validate_max_edges(max_edges)
+        return self._verify_bundle(
             macaroon,
             key,
-            discharge_macaroons
+            discharge_macaroons,
+            max_edges
         )
+
+    def _verify_bundle(self, macaroon, key, discharge_macaroons,
+                       max_edges):
+        # All state is local to this call, so callbacks that re-enter
+        # verify() get independent results.
+        discharges_by_id = index_discharges(macaroon, discharge_macaroons)
+        reachable = traverse_reachable(macaroon, discharges_by_id,
+                                       max_edges)
+
+        derived_key = generate_derived_key(convert_to_bytes(key))
+        keys_by_id = {}
+        pending_first_party = []
+
+        root_signature, root_references = self._bundle_signature_chain(
+            macaroon, derived_key, pending_first_party
+        )
+        if not self._signatures_match(
+                macaroon.signature_bytes,
+                binascii.hexlify(root_signature)):
+            raise MacaroonInvalidSignatureException(
+                'Signatures do not match'
+            )
+        self._record_reference_keys(keys_by_id, root_references)
+
+        # Discharges are discovered parent-first, so every discharge's
+        # key has been unwrapped from a reference by the time it is
+        # verified here. Each discharge is verified once, no matter how
+        # many references point to it.
+        for discharge in reachable:
+            discharge_key = keys_by_id.get(discharge.identifier_bytes)
+            if discharge_key is None:
+                raise MacaroonVerificationFailedException(
+                    'No key available for discharge macaroon: '
+                    '{!r}'.format(discharge.identifier_bytes)
+                )
+            discharge_signature, references = (
+                self._bundle_signature_chain(
+                    discharge, discharge_key, pending_first_party
+                )
+            )
+            bound_signature = binascii.unhexlify(
+                HashSignaturesBinder(macaroon).bind_signature(
+                    binascii.hexlify(discharge_signature)
+                )
+            )
+            if not self._signatures_match(
+                    discharge.signature_bytes,
+                    binascii.hexlify(bound_signature)):
+                raise MacaroonInvalidSignatureException(
+                    'Signatures do not match'
+                )
+            self._record_reference_keys(keys_by_id, references)
+
+        # First-party caveats are only checked once every signature,
+        # binding and unwrapped key has been verified.
+        for caveat, signature in pending_first_party:
+            if not (
+                self
+                .first_party_caveat_verifier_delegate
+                .verify_first_party_caveat(self, caveat, signature)
+            ):
+                raise MacaroonUnmetCaveatException(
+                    'Caveat not met: {}'.format(caveat.caveat_id)
+                )
+
+        return True
+
+    def _bundle_signature_chain(self, macaroon, key,
+                                pending_first_party):
+        # Compute the macaroon's signature chain, unwrapping the key of
+        # every discharge it references. First-party caveats are
+        # recorded, along with the signature preceding each, so they can
+        # be checked after all cryptographic verification succeeds.
+        signature = hmac_digest(key, macaroon.identifier_bytes)
+        references = []
+        for caveat in macaroon.caveats:
+            if caveat.first_party():
+                pending_first_party.append((caveat, signature))
+                signature = (
+                    self
+                    .first_party_caveat_verifier_delegate
+                    .update_signature(signature, caveat)
+                )
+            else:
+                try:
+                    caveat_key = (
+                        self
+                        .third_party_caveat_verifier_delegate
+                        ._extract_caveat_key(signature, caveat)
+                    )
+                except CryptoError:
+                    raise MacaroonVerificationFailedException(
+                        'Could not unwrap key for caveat: '
+                        '{!r}'.format(caveat.caveat_id_bytes)
+                    )
+                references.append((caveat.caveat_id_bytes, caveat_key))
+                signature = (
+                    self
+                    .third_party_caveat_verifier_delegate
+                    .update_signature(signature, caveat)
+                )
+        return signature, references
+
+    @staticmethod
+    def _record_reference_keys(keys_by_id, references):
+        # Every reference is unwrapped independently, and every key
+        # unwrapped for a discharge must match the key used to verify
+        # that discharge.
+        for identifier, caveat_key in references:
+            established = keys_by_id.get(identifier)
+            if established is None:
+                keys_by_id[identifier] = caveat_key
+            elif not constant_time_compare(established, caveat_key):
+                raise MacaroonVerificationFailedException(
+                    'Conflicting keys unwrapped for discharge macaroon: '
+                    '{!r}'.format(identifier)
+                )
 
     def verify_discharge(self, root, discharge, key, discharge_macaroons=None):
         calculated_signature = hmac_digest(
