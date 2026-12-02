@@ -14,6 +14,7 @@ from pymacaroons.bundle import (
     traverse_reachable,
     validate_max_edges
 )
+from pymacaroons.macaroon import Macaroon
 from pymacaroons.exceptions import (
     MacaroonInvalidSignatureException,
     MacaroonUnmetCaveatException,
@@ -22,6 +23,12 @@ from pymacaroons.exceptions import (
 from pymacaroons.caveat_delegates import (
     FirstPartyCaveatVerifierDelegate,
     ThirdPartyCaveatVerifierDelegate,
+)
+from pymacaroons.once import (
+    issuer_fingerprint,
+    parse_once_identifier,
+    read_redeemed_ids,
+    redeem_ids,
 )
 from pymacaroons.utils import (
     convert_to_bytes,
@@ -90,6 +97,7 @@ class Verifier(object):
             fails
         '''
         if max_edges is None:
+            self._reject_one_time_macaroon(macaroon)
             key = generate_derived_key(convert_to_bytes(key))
             return self.verify_discharge(
                 macaroon,
@@ -98,12 +106,163 @@ class Verifier(object):
                 discharge_macaroons
             )
         validate_max_edges(max_edges)
+        self._reject_one_time_macaroon(macaroon)
         return self._verify_bundle(
             macaroon,
             key,
             discharge_macaroons,
             max_edges
         )
+
+    def redeem_many(self, entries, *, ledger_path):
+        '''Redeem a batch of one-time macaroons.
+
+        Every entry in the batch is verified independently: its root
+        signature must match its key, it must carry a one-time
+        redemption id, it must have no third-party caveats, and all of
+        its first-party caveats must be met through the registered
+        callbacks. Only if every entry passes, every redemption id is
+        distinct, and none is already recorded in the ledger are the
+        ids recorded. The check and the write happen under a file lock
+        that is shared by threads and processes, so batches whose ids
+        overlap can never both succeed.
+
+        The callbacks run before the ledger lock is taken, so a batch
+        stalled inside a callback does not block other batches with
+        disjoint ids. Ids already redeemed when the batch starts are
+        rejected before any callback runs. Each entry is verified from
+        a private copy, so a caller's object changing during a callback
+        cannot change the macaroon or id being redeemed.
+
+        :param entries: a non-empty sequence of (macaroon, key) pairs
+        :param ledger_path: path to the local redemption ledger file
+        :return: True when the whole batch was redeemed
+        :raises ValueError: if entries is empty
+        :raises MacaroonVerificationFailedException: if any entry is
+            invalid, not one-time, contains a third-party caveat, fails
+            verification or a caveat callback, repeats or reuses a
+            redemption id, or if the ledger belongs to another issuer
+        '''
+        try:
+            entries = list(entries)
+        except TypeError:
+            raise ValueError('entries must not be empty')
+        if not entries:
+            raise ValueError('entries must not be empty')
+        return self._redeem_many(entries, ledger_path)
+
+    def _redeem_many(self, entries, ledger_path):
+        snapshots = []
+        for entry in entries:
+            try:
+                macaroon, key = entry
+            except (TypeError, ValueError):
+                raise MacaroonVerificationFailedException(
+                    'Each entry must be a (macaroon, key) pair'
+                )
+            if not isinstance(macaroon, Macaroon):
+                raise MacaroonVerificationFailedException(
+                    'Each entry must contain a Macaroon'
+                )
+            # Verify a private snapshot, so the caller mutating its
+            # object during a callback cannot change what is redeemed.
+            snapshot = macaroon.copy()
+            redemption_id = parse_once_identifier(
+                snapshot.identifier_bytes
+            )
+            if redemption_id is None:
+                raise MacaroonVerificationFailedException(
+                    'Macaroon is not a one-time macaroon'
+                )
+            if snapshot.third_party_caveats():
+                raise MacaroonVerificationFailedException(
+                    'One-time macaroons cannot carry third-party caveats'
+                )
+            snapshots.append((snapshot, key, redemption_id))
+
+        issuers = set()
+        for _, key, _ in snapshots:
+            try:
+                issuers.add(issuer_fingerprint(key))
+            except (TypeError, ValueError):
+                raise MacaroonVerificationFailedException(
+                    'Each entry must contain a valid key'
+                )
+        if len(issuers) != 1:
+            raise MacaroonVerificationFailedException(
+                'A redemption batch must come from a single issuer'
+            )
+        issuer = issuers.pop()
+
+        # Verify signatures before doing anything else, so ids can be
+        # checked against the ledger without running caveat callbacks.
+        for snapshot, key, _ in snapshots:
+            try:
+                self._verify_once_signature(snapshot, key)
+            except MacaroonVerificationFailedException:
+                raise
+            except Exception as error:
+                raise MacaroonVerificationFailedException(
+                    'Signature verification failed: {}'.format(error)
+                )
+        redemption_ids = [redemption_id
+                          for _, _, redemption_id in snapshots]
+        if len(set(redemption_ids)) != len(redemption_ids):
+            raise MacaroonVerificationFailedException(
+                'Duplicate redemption id in batch'
+            )
+
+        # Reject ids that were already redeemed when the batch started
+        # without running callbacks for them.
+        already_redeemed = read_redeemed_ids(ledger_path, issuer)
+        if any(redemption_id in already_redeemed
+               for redemption_id in redemption_ids):
+            raise MacaroonVerificationFailedException(
+                'One or more redemption ids have already been redeemed'
+            )
+
+        for snapshot, key, _ in snapshots:
+            try:
+                self._verify_once_caveats(snapshot, key)
+            except MacaroonVerificationFailedException:
+                raise
+            except Exception as error:
+                raise MacaroonVerificationFailedException(
+                    'Caveat verification failed: {}'.format(error)
+                )
+
+        redeem_ids(ledger_path, issuer, redemption_ids)
+        return True
+
+    def _verify_once_signature(self, macaroon, key):
+        key = generate_derived_key(convert_to_bytes(key))
+        calculated_signature = hmac_digest(key, macaroon.identifier_bytes)
+        for caveat in macaroon.caveats:
+            calculated_signature = (
+                self
+                .first_party_caveat_verifier_delegate
+                .update_signature(calculated_signature, caveat)
+            )
+        if not self._signatures_match(
+                macaroon.signature_bytes,
+                binascii.hexlify(calculated_signature)):
+            raise MacaroonInvalidSignatureException(
+                'Signatures do not match'
+            )
+        return True
+
+    def _verify_once_caveats(self, macaroon, key):
+        key = generate_derived_key(convert_to_bytes(key))
+        return self.verify_discharge(
+            macaroon, macaroon, key, None, allow_once=True
+        )
+
+    @staticmethod
+    def _reject_one_time_macaroon(macaroon):
+        if parse_once_identifier(macaroon.identifier_bytes) is not None:
+            raise MacaroonVerificationFailedException(
+                'One-time macaroons must be redeemed, not verified'
+            )
 
     def _verify_bundle(self, macaroon, key, discharge_macaroons,
                        max_edges):
@@ -133,6 +292,7 @@ class Verifier(object):
         # verified here. Each discharge is verified once, no matter how
         # many references point to it.
         for discharge in reachable:
+            self._reject_one_time_macaroon(discharge)
             discharge_key = keys_by_id.get(discharge.identifier_bytes)
             if discharge_key is None:
                 raise MacaroonVerificationFailedException(
@@ -222,7 +382,10 @@ class Verifier(object):
                     '{!r}'.format(identifier)
                 )
 
-    def verify_discharge(self, root, discharge, key, discharge_macaroons=None):
+    def verify_discharge(self, root, discharge, key, discharge_macaroons=None,
+                         allow_once=False):
+        if not allow_once:
+            self._reject_one_time_macaroon(discharge)
         calculated_signature = hmac_digest(
             key, discharge.identifier_bytes
         )

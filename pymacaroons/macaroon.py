@@ -8,6 +8,10 @@ from pymacaroons.bundle import (
     traverse_reachable,
     validate_max_edges
 )
+from pymacaroons.once import (
+    build_once_identifier,
+    parse_once_identifier,
+)
 from pymacaroons.serializers.binary_serializer import BinarySerializer
 from pymacaroons.exceptions import MacaroonInitException
 from pymacaroons.utils import (
@@ -54,6 +58,45 @@ class Macaroon(object):
             raise MacaroonInitException(
                 'Must supply serialized macaroon.'
             )
+
+    @classmethod
+    def issue_once(cls, location, identifier, key, *, redemption_id):
+        '''Issue a one-time root macaroon.
+
+        One-time macaroons behave like ordinary macaroons apart from
+        carrying an issuer-assigned redemption id in their signed
+        identifier. The id is covered by the root signature, so holders
+        cannot add one to an ordinary macaroon, or replace the id of an
+        issued one, without invalidating the signature.
+
+        Ordinary verification (Verifier.verify) rejects one-time
+        macaroons, whether used as a root or as a discharge; they can
+        only be redeemed through Verifier.redeem_many. A redemption
+        ledger belongs to a single issuer.
+
+        :param location: the macaroon location
+        :param identifier: the ordinary identifier to embed
+        :param key: the signing key
+        :param redemption_id: the issuer-assigned redemption id; must
+            be exactly 32 lowercase hexadecimal characters
+        :return: a new one-time root macaroon
+        :raises ValueError: if the redemption id has the wrong form
+        '''
+        identifier = build_once_identifier(identifier, redemption_id)
+        return cls(
+            location=location,
+            identifier=identifier,
+            key=key
+        )
+
+    @property
+    def redemption_id(self):
+        '''The redemption id carried by a one-time macaroon, or None.
+
+        This value is meaningful only after the root signature has been
+        verified: an untrusted macaroon can claim any identifier.
+        '''
+        return parse_once_identifier(self.identifier_bytes)
 
     @property
     def location(self):

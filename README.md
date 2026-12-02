@@ -143,6 +143,70 @@ limit, a missing discharge, a reference cycle, or duplicate/root-colliding
 identifiers all raise `MacaroonVerificationFailedException`. Passing
 `max_edges=None` (the default) keeps the previous verification behavior.
 
+### One-Time Macaroons
+
+A single application may need several macaroons, and every one of them must
+be redeemed for the application to proceed. Issuing a one-time macaroon
+attaches an issuer-assigned `redemption_id` to the signed identifier, so a
+holder cannot add an id to an ordinary macaroon, and cannot replace the id
+of an issued one, without invalidating the signature. The id is part of the
+macaroon identifier, so copies, extra caveats, and serializing with either
+the JSON or binary format all keep the same id.
+
+```python
+from pymacaroons import Macaroon, Verifier
+
+# The issuer assigns a redemption id: exactly 32 lowercase hex characters.
+# Anything else raises ValueError.
+m = Macaroon.issue_once(
+    location='http://mybank/',
+    identifier='key-for-bob',
+    key='asdfasdfas-a-very-secret-signing-key',
+    redemption_id='0123456789abcdef0123456789abcdef',
+)
+m.add_first_party_caveat('account = 3735928559')
+
+print(m.redemption_id)
+# 0123456789abcdef0123456789abcdef
+```
+
+One-time macaroons cannot be verified as ordinary credentials: passing one
+to `Verifier.verify`, as a root or as a third-party discharge, raises
+`MacaroonVerificationFailedException` even if every signature and caveat
+would otherwise pass. They are redeemed instead, as a batch:
+
+```python
+v = Verifier()
+v.satisfy_exact('account = 3735928559')
+
+# entries is a non-empty sequence of (macaroon, key) pairs. Every macaroon
+# is verified against its own key, must carry a redemption id, must have no
+# third-party caveats, and every first-party caveat must be met. Only then
+# are all the ids recorded in the ledger file and True returned.
+assert v.redeem_many(
+    [(m, 'asdfasdfas-a-very-secret-signing-key')],
+    ledger_path='/var/lib/mybank/redemptions.json',
+)
+```
+
+The batch is all-or-nothing: if any ticket is ordinary, carries a
+third-party caveat, has a duplicate or already redeemed id, fails
+verification, or has an unmet caveat (including a callback that raises),
+none of the ids are consumed and `MacaroonVerificationFailedException` is
+raised. An empty batch raises `ValueError`. Already redeemed ids are
+rejected before any caveat callback runs, so tickets that are spent do not
+cause callbacks to run. A callback that mutates the caller's macaroon
+object cannot change what is redeemed: each entry is verified from a
+private snapshot.
+
+The ledger is a local file, so redeemed ids are remembered across process
+restarts, and one ledger belongs to a single issuer (identified by the
+signing key). Check-and-write is done under a file lock shared by threads
+and processes, so concurrent batches with overlapping ids can never both
+succeed. Verifying a batch does not hold the lock while caveat callbacks
+run, so a batch stalled in a callback does not block batches with disjoint
+ids.
+
 ## Documentation
 
 The latest documentation can always be found on [ReadTheDocs](http://pymacaroons.readthedocs.org/en/latest/).
